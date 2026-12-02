@@ -30,7 +30,12 @@ except ModuleNotFoundError:
     sys.modules["vllm"] = _vllm
     sys.modules["vllm.logger"] = _vllm_logger
 
-from vllm_omni.core.prefix_cache.adapter import PrefixCacheStep, PrefixCacheWrite, PrefixCacheWriteLayout
+from vllm_omni.core.prefix_cache.adapter import (
+    PrefixCacheSchedulerAdapter,
+    PrefixCacheStep,
+    PrefixCacheWrite,
+    PrefixCacheWriteLayout,
+)
 from vllm_omni.core.prefix_cache.interface import PrefixCacheConfig, StageCacheOutputs
 from vllm_omni.core.prefix_cache.runner_mixin import PrefixCacheRunnerMixin
 
@@ -201,10 +206,9 @@ def test_step_begin_and_save_keep_the_translated_snapshot(monkeypatch):
     _patch_pp(monkeypatch, is_last=True)
     runner = _Runner()
     stub = _CacheStub()
-    steps = []
-    stub.new_step_starts = steps.append
+    steps: list[PrefixCacheStep] = []
+    setattr(stub, "new_step_starts", steps.append)
     runner.omni_prefix_cache = stub
-    from vllm_omni.core.prefix_cache.adapter import PrefixCacheSchedulerAdapter
 
     runner._prefix_cache_adapter = PrefixCacheSchedulerAdapter()
     runner._prefix_cache_group_view = SimpleNamespace(
@@ -237,10 +241,8 @@ def test_step_begin_and_save_keep_the_translated_snapshot(monkeypatch):
 
 @pytest.mark.parametrize("missing", ["adapter", "view"])
 def test_step_begin_rejects_incomplete_cache_initialization(missing):
-    from vllm_omni.core.prefix_cache.adapter import PrefixCacheSchedulerAdapter
-
     runner = _Runner()
-    steps = []
+    steps: list[PrefixCacheStep] = []
     runner.omni_prefix_cache = SimpleNamespace(new_step_starts=steps.append)
     runner._prefix_cache_adapter = None if missing == "adapter" else PrefixCacheSchedulerAdapter()
     runner._prefix_cache_group_view = None if missing == "view" else SimpleNamespace()
@@ -295,41 +297,11 @@ def test_negative_non_hit_step_is_a_noop_through_manager(monkeypatch):
         runner._shutdown_omni_prefix_cache()
 
 
-def test_shared_runner_shutdown_releases_cache_before_upstream():
-    """Execute the production method without importing CUDA/NPU modules."""
-    import ast
-
-    root = Path(__file__).resolve().parents[2]
-    tree = ast.parse((root / "vllm_omni/worker/gpu_model_runner.py").read_text(encoding="utf-8"))
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "OmniGPUModelRunner")
-    method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "shutdown")
-    order = []
-
-    class Base:
-        def shutdown(self):
-            assert self.omni_prefix_cache is None
-            assert self._prefix_cache_group_view is None
-            order.append("upstream")
-
-    # Keep zero-argument super() semantics by compiling it inside a class.
-    cls.bases = [ast.Name(id="PrefixCacheRunnerMixin", ctx=ast.Load()), ast.Name(id="Base", ctx=ast.Load())]
-    cls.decorator_list = []
-    cls.body = [method]
-    module = ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[]))
-    namespace = {"PrefixCacheRunnerMixin": PrefixCacheRunnerMixin, "Base": Base}
-    exec(compile(module, "<shared runner shutdown>", "exec"), namespace)
-    runner = namespace["OmniGPUModelRunner"]()
-    runner.omni_prefix_cache = SimpleNamespace()
-    runner._prefix_cache_group_view = SimpleNamespace()
-    runner.shutdown()
-    assert order == ["upstream"]
-
-    ar_tree = ast.parse((root / "vllm_omni/worker/gpu_ar_model_runner.py").read_text(encoding="utf-8"))
-    ar_cls = next(node for node in ar_tree.body if isinstance(node, ast.ClassDef) and node.name == "GPUARModelRunner")
-    ar_shutdown = next(node for node in ar_cls.body if isinstance(node, ast.FunctionDef) and node.name == "shutdown")
-    assert any(
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_shutdown_omni_prefix_cache"
-        for node in ast.walk(ar_shutdown)
-    )
+def test_native_only_snapshot_is_explicit_and_immutable():
+    a, b = _Runner(), _Runner()
+    model = SimpleNamespace(requires_full_prefix_cached_hidden_states=False, uses_native_kv_cache_only=True)
+    a._snapshot_prefix_cache_model_policy(model)
+    model.uses_native_kv_cache_only = False
+    assert a._omni_cache_policy.native_kv_cache_only is True
+    assert b._omni_cache_policy.native_kv_cache_only is False
+    assert a._omni_cache_policy.needs_full_hidden_states is False

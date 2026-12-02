@@ -20,6 +20,7 @@ mm does not.
 """
 
 from vllm_omni.core.prefix_cache.adapter import (
+    PrefixCacheDelivery,
     PrefixCacheEventKind,
     PrefixCacheRequestEvent,
     PrefixCacheSchedulerAdapter,
@@ -29,6 +30,8 @@ from vllm_omni.core.prefix_cache.adapter import (
 )
 from vllm_omni.core.prefix_cache.group_view import (
     FullAttentionGroupView,
+    MRv2FullAttentionGroupView,
+    check_mrv2_prefix_cache_layout,
     check_prefix_cache_kv_groups,
     check_prefix_cache_kv_transfer,
     get_prefix_cache_group_view,
@@ -47,8 +50,10 @@ from vllm_omni.core.prefix_cache.slot_index import SlotIndex
 __all__ = [
     "HIDDEN_KEY",
     "FullAttentionGroupView",
+    "MRv2FullAttentionGroupView",
     "ModelCachePolicy",
     "OmniPrefixCacheManager",
+    "PrefixCacheDelivery",
     "PrefixCacheEventKind",
     "PrefixCacheRequestEvent",
     "PrefixCacheSchedulerAdapter",
@@ -59,6 +64,7 @@ __all__ = [
     "StageCacheOutputs",
     "PrefixCacheConfig",
     "SlotIndex",
+    "check_mrv2_prefix_cache_layout",
     "check_prefix_cache_kv_groups",
     "check_prefix_cache_kv_transfer",
     "get_prefix_cache_group_view",
