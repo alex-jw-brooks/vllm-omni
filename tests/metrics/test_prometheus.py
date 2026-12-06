@@ -103,6 +103,22 @@ class TestMetricObservation:
         )
         assert e2e_count == 3.0
 
+    def test_watermark_requests_count_by_modality_and_status(
+        self, prom: OmniPrometheusMetrics, registry: CollectorRegistry
+    ) -> None:
+        """Ensure watermark outcomes are counted per modality and status."""
+        labels = {"model_name": _MODEL, "modality": "audio", "status": "skipped"}
+        before = registry.get_sample_value(defs.WATERMARK_REQUESTS + "_total", labels) or 0.0
+        prom.count_request_watermark_status("audio", "skipped")
+        assert registry.get_sample_value(defs.WATERMARK_REQUESTS + "_total", labels) == before + 1
+
+    def test_watermark_requests_not_written_without_log_stats(self, registry: CollectorRegistry) -> None:
+        """Ensure watermark outcomes are not recorded when stats logging is off."""
+        disabled = OmniPrometheusMetrics(model_name="watermark-disabled", log_stats=False)
+        disabled.count_request_watermark_status("audio", "watermarked")
+        labels = {"model_name": "watermark-disabled", "modality": "audio", "status": "watermarked"}
+        assert registry.get_sample_value(defs.WATERMARK_REQUESTS + "_total", labels) is None
+
 
 class TestLabelCorrectness:
     def test_pipeline_metrics_carry_model_name(self, scrape_output: str) -> None:

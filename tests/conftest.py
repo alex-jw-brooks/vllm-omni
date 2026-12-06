@@ -26,6 +26,7 @@ pytest_plugins = (
     "tests.helpers.fixtures.cpu_threads",
     "tests.helpers.fixtures.log",
     "tests.helpers.fixtures.media",
+    "tests.helpers.fixtures.metrics",
     "tests.helpers.fixtures.pytest_collection",
     "tests.helpers.fixtures.pytest_run_args",
     "tests.helpers.fixtures.runtime",

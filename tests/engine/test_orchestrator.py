@@ -287,6 +287,10 @@ class FakeOutputProcessor:
         return None
 
     def process_outputs(self, *_args, **_kwargs):
+        # Like the real processor, finished requests leave request_states.
+        for output in self.request_outputs:
+            if output.finished:
+                self.request_states.pop(output.request_id, None)
         return SimpleNamespace(
             request_outputs=list(self.request_outputs),
             reqs_to_abort=[],
@@ -1316,7 +1320,7 @@ async def test_run_single_stage_diffusion(orchestrator_factory) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage_type", ["llm", "diffusion"])
 @pytest.mark.parametrize("watermarking", [None, True, False])
-async def test_request_watermarking(stage_type: str, watermarking: bool | None) -> None:
+async def test_request_watermarking(stage_type: str, watermarking: bool | None, prom_metrics, watermark_count) -> None:
     watermarker = MagicMock()
     watermarker.watermark_output.side_effect = lambda _request_id, samples, _metadata: samples
 
@@ -1326,7 +1330,7 @@ async def test_request_watermarking(stage_type: str, watermarking: bool | None) 
 
     # Build the output for the correct stage type
     if stage_type == "llm":
-        processor = FakeOutputProcessor()
+        processor = FakeOutputProcessor(request_outputs=[_build_request_output("r")])
         processor.request_states = {"r": object()}
         stage_pool_kwargs["output_processor"] = processor
         output = OmniEngineCoreOutput(
@@ -1357,18 +1361,20 @@ async def test_request_watermarking(stage_type: str, watermarking: bool | None) 
 
     # Call the corresponding stage processor based on the type
     if stage_type == "diffusion":
-        await pool.process_diffusion_output(output)
+        await pool.process_diffusion_output(output, prom_metrics=prom_metrics)
     else:
         await pool.process_llm_raw_outputs(
             0,
             OmniEngineCoreOutputs(outputs=[output], timestamp=1.0, scheduler_stats=None, weight_version=None),
+            prom_metrics=prom_metrics,
         )
 
-    # Then ensure the watermarking behavior is as expected
+    # Then ensure the watermarking behavior and the finished request's status are as expected
     if watermarking is not False:
         watermarker.watermark_output.assert_called_once()
     else:
         watermarker.watermark_output.assert_not_called()
+    assert watermark_count("not_watermarked" if watermarking is False else "watermarked") == 1
 
 
 class _OffsetAudioWatermarker(AudioWatermarkerBase[None]):
@@ -1384,13 +1390,15 @@ class _OffsetAudioWatermarker(AudioWatermarkerBase[None]):
         raise NotImplementedError("detection is not exercised in these tests")
 
 
-def _audio_stage_pool(client: FakeStageClient, *, output_processor: FakeOutputProcessor | None = None) -> StagePool:
+def _audio_stage_pool(
+    client: FakeStageClient, *, output_processor: FakeOutputProcessor | None = None, strict_watermarking: bool = True
+) -> StagePool:
     return StagePool(
         0,
         client,
         output_processor=output_processor,
         watermarkers={"audio": _OffsetAudioWatermarker()},
-        strict_watermarking=True,
+        strict_watermarking=strict_watermarking,
     )
 
 
@@ -1407,12 +1415,29 @@ def _diffusion_audio_output(request_id: str, sample_rate: int | None) -> OmniReq
     )
 
 
+def _audio_core_output(request_id: str, sample_rate: int | None = 24_000) -> OmniEngineCoreOutput:
+    """An LLM audio output; without a sample rate, watermarking it fails."""
+    multimodal_output = {"model_outputs": torch.zeros(8)} | ({"sr": sample_rate} if sample_rate else {})
+    return OmniEngineCoreOutput(request_id=request_id, new_token_ids=[], multimodal_output=multimodal_output)
+
+
 @pytest.mark.asyncio
-async def test_strict_watermark_failure_replaces_llm_output_with_error() -> None:
-    """Ensure strict LLM watermark failures never emit the unwatermarked output."""
-    processor = FakeOutputProcessor(request_outputs=[_build_request_output("bad"), _build_request_output("good")])
+@pytest.mark.parametrize(
+    ("strict", "bad_finished", "skipped"), [(True, False, 1), (False, True, 1), (False, False, None)]
+)
+async def test_llm_watermark_failure_output_and_status(
+    strict: bool, bad_finished: bool, skipped: int | None, prom_metrics, watermark_count
+) -> None:
+    """Ensure LLM watermark failures count as skipped when the request ends, and strict ones never emit the output."""
+    # A strict failure ends the request; a non-strict one is only counted once the request finishes.
+    processor = FakeOutputProcessor(
+        request_outputs=[
+            _build_request_output("bad", finished=bad_finished),
+            _build_request_output("good", finished=False),
+        ]
+    )
     processor.request_states = {"bad": object(), "good": object()}
-    pool = _audio_stage_pool(_audio_stage_client("llm"), output_processor=processor)
+    pool = _audio_stage_pool(_audio_stage_client("llm"), output_processor=processor, strict_watermarking=strict)
     for request_id in ("bad", "good"):
         state = OrchestratorRequestState(
             request_id=request_id, sampling_params_list=[SamplingParams()], final_stage_id=0
@@ -1426,12 +1451,128 @@ async def test_strict_watermark_failure_replaces_llm_output_with_error() -> None
     ]
 
     outputs = await pool.process_llm_raw_outputs(
-        0, OmniEngineCoreOutputs(outputs=raw_outputs, timestamp=1.0, scheduler_stats=None, weight_version=None)
+        0,
+        OmniEngineCoreOutputs(outputs=raw_outputs, timestamp=1.0, scheduler_stats=None, weight_version=None),
+        prom_metrics=prom_metrics,
     )
 
-    good_output, bad_output = outputs
-    assert good_output.request_id == "good"
-    assert (bad_output.request_id, bad_output.error) == ("bad", "Failed to watermark output")
+    if strict:
+        good_output, bad_output = outputs
+        assert good_output.request_id == "good"
+        assert (bad_output.request_id, bad_output.error) == ("bad", "Failed to watermark output")
+    else:
+        assert outputs == processor.request_outputs
+    # "good" has not finished, so it is never counted
+    assert watermark_count("skipped") == skipped
+    assert watermark_count("watermarked") is None
+
+
+async def _submit_watermarked_llm_request(pool: StagePool, request_id: str = "r") -> None:
+    state = OrchestratorRequestState(request_id=request_id, sampling_params_list=[SamplingParams()], final_stage_id=0)
+    await pool.submit_initial(request_id, state, SimpleNamespace(request_id=request_id))
+
+
+@pytest.mark.asyncio
+async def test_segment_boundary_is_not_counted_as_finish(prom_metrics, watermark_count) -> None:
+    """Ensure an output saying finished=True is not counted while the processor keeps the request."""
+    processor = FakeOutputProcessor()
+    processor.request_states = {"r": object()}
+    processor.process_outputs = lambda *_args, **_kwargs: SimpleNamespace(
+        request_outputs=[_build_request_output("r")], reqs_to_abort=[]
+    )
+    pool = _audio_stage_pool(_audio_stage_client("llm"), output_processor=processor, strict_watermarking=False)
+    await _submit_watermarked_llm_request(pool)
+
+    await pool.process_llm_raw_outputs(
+        0,
+        OmniEngineCoreOutputs(outputs=[_audio_core_output("r")], timestamp=1.0),
+        prom_metrics=prom_metrics,
+    )
+
+    for status in ("watermarked", "skipped", "not_watermarked"):
+        assert watermark_count(status) is None
+
+
+@pytest.mark.asyncio
+async def test_earlier_failed_output_counts_request_as_skipped(prom_metrics, watermark_count) -> None:
+    """Ensure a non-strict failure on an earlier output makes the finished request skipped."""
+    processor = FakeOutputProcessor()
+    processor.request_states = {"r": object()}
+    pool = _audio_stage_pool(_audio_stage_client("llm"), output_processor=processor, strict_watermarking=False)
+    await _submit_watermarked_llm_request(pool)
+
+    processor.request_outputs = [_build_request_output("r", finished=False)]
+    await pool.process_llm_raw_outputs(
+        0,
+        OmniEngineCoreOutputs(outputs=[_audio_core_output("r", sample_rate=None)], timestamp=1.0),
+        prom_metrics=prom_metrics,
+    )
+    processor.request_outputs = [_build_request_output("r")]
+    await pool.process_llm_raw_outputs(
+        0, OmniEngineCoreOutputs(outputs=[_audio_core_output("r")], timestamp=1.0), prom_metrics=prom_metrics
+    )
+
+    assert watermark_count("skipped") == 1
+    assert watermark_count("watermarked") is None
+
+
+@pytest.mark.asyncio
+async def test_strict_failure_of_request_aborted_during_watermarking_is_not_counted(
+    prom_metrics, watermark_count
+) -> None:
+    """Ensure a strict failure is not counted when a client abort removed the request while it was watermarked."""
+    processor = FakeOutputProcessor()
+    processor.request_states = {"r": object()}
+    watermarker = MagicMock()
+
+    def abort_then_fail(*_args):
+        processor.request_states.pop("r")
+        raise RuntimeError("watermarking failed")
+
+    watermarker.watermark_output.side_effect = abort_then_fail
+    pool = StagePool(
+        0,
+        [_audio_stage_client("llm")],
+        output_processor=processor,
+        watermarkers={"audio": watermarker},
+        strict_watermarking=True,
+    )
+    await _submit_watermarked_llm_request(pool)
+
+    await pool.process_llm_raw_outputs(
+        0,
+        OmniEngineCoreOutputs(outputs=[_audio_core_output("r")], timestamp=1.0),
+        prom_metrics=prom_metrics,
+    )
+
+    assert watermark_count("skipped") is None
+
+
+@pytest.mark.asyncio
+async def test_finish_counted_before_release_during_abort_rpc(prom_metrics, watermark_count) -> None:
+    """Ensure a finished request is counted even if its binding is released during the pool's abort RPC."""
+    processor = FakeOutputProcessor(request_outputs=[_build_request_output("r")])
+    processor.request_states = {"r": object()}
+    process_outputs = processor.process_outputs
+    # A stop string finishes the request in the processor while the engine still has it, so the pool aborts it.
+    processor.process_outputs = lambda *args, **kwargs: SimpleNamespace(
+        request_outputs=process_outputs(*args, **kwargs).request_outputs, reqs_to_abort=["r"]
+    )
+    client = _audio_stage_client("llm")
+    pool = _audio_stage_pool(client, output_processor=processor, strict_watermarking=False)
+    await _submit_watermarked_llm_request(pool)
+
+    async def release_during_abort(_request_ids):
+        pool.release_binding("r")
+
+    client.abort_requests_async = release_during_abort
+    await pool.process_llm_raw_outputs(
+        0,
+        OmniEngineCoreOutputs(outputs=[_audio_core_output("r")], timestamp=1.0),
+        prom_metrics=prom_metrics,
+    )
+
+    assert watermark_count("watermarked") == 1
 
 
 @pytest.mark.asyncio
@@ -4280,7 +4421,7 @@ async def test_orchestrator_does_not_build_iteration_stats_without_stat_logger(o
 
 
 @pytest.mark.asyncio
-async def test_stage_pool_preserves_none_iteration_stats() -> None:
+async def test_stage_pool_preserves_none_iteration_stats(prom_metrics) -> None:
     client = FakeStageClient(stage_type="llm", final_output=True)
     processor = RecordingOutputProcessor()
     pool = StagePool(
@@ -4291,13 +4432,13 @@ async def test_stage_pool_preserves_none_iteration_stats() -> None:
     )
     raw_outputs = _engine_core_outputs("raw", timestamp=1.0)
 
-    await pool.process_llm_raw_outputs(0, raw_outputs, iteration_stats=None)
+    await pool.process_llm_raw_outputs(0, raw_outputs, iteration_stats=None, prom_metrics=prom_metrics)
 
     assert processor.process_calls[0][0][2] is None
 
 
 @pytest.mark.asyncio
-async def test_stage_pool_sends_a_stage_payload_only_for_requests_it_still_serves() -> None:
+async def test_stage_pool_sends_a_stage_payload_only_for_requests_it_still_serves(prom_metrics) -> None:
     """Ensure a returned stage payload becomes sender info only while its request is bound to the pool."""
     pool = StagePool(
         0,
@@ -4314,13 +4455,13 @@ async def test_stage_pool_sends_a_stage_payload_only_for_requests_it_still_serve
         ]
     )
 
-    await pool.process_llm_raw_outputs(0, raw_outputs)
+    await pool.process_llm_raw_outputs(0, raw_outputs, prom_metrics=prom_metrics)
     assert pool.get_payload_sender_info("bound") == b"payload"
     assert pool.get_payload_sender_info("released") is None
 
 
 @pytest.mark.asyncio
-async def test_stage_pool_process_llm_raw_outputs_mutates_iteration_stats() -> None:
+async def test_stage_pool_process_llm_raw_outputs_mutates_iteration_stats(prom_metrics) -> None:
     client = FakeStageClient(stage_type="llm", final_output=True)
     processor = IterationStatsOutputProcessor()
     pool = StagePool(
@@ -4332,13 +4473,13 @@ async def test_stage_pool_process_llm_raw_outputs_mutates_iteration_stats() -> N
     raw_outputs = _engine_core_outputs("raw", timestamp=1.0)
     iteration_stats = IterationStats()
 
-    await pool.process_llm_raw_outputs(0, raw_outputs, iteration_stats=iteration_stats)
+    await pool.process_llm_raw_outputs(0, raw_outputs, iteration_stats=iteration_stats, prom_metrics=prom_metrics)
 
     assert iteration_stats.num_generation_tokens == 3
 
 
 @pytest.mark.asyncio
-async def test_stage_pool_watermark_cancellation_waits_before_abort() -> None:
+async def test_stage_pool_watermark_cancellation_waits_before_abort(prom_metrics) -> None:
     """Ensure cancellation waits for watermark work before releasing the lock."""
     worker_started = threading.Event()
     release_worker = threading.Event()
@@ -4377,6 +4518,7 @@ async def test_stage_pool_watermark_cancellation_waits_before_abort() -> None:
         pool.process_llm_raw_outputs(
             0,
             SimpleNamespace(outputs=[engine_output], timestamp=1.0, scheduler_stats=None),
+            prom_metrics=prom_metrics,
         )
     )
     await asyncio.wait_for(asyncio.to_thread(worker_started.wait), timeout=5)
